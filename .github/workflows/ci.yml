@@ -20,11 +20,11 @@ jobs:
           globs: |
             **/*.md
             !**/CHANGELOG*.md
-      - name: Check Bash syntax
+      - name: Check Ruby syntax
         run: |
-          bash -n helper/image-helper
-          bash -n test/fixtures.sh
-          bash -n test/haproxy/bootstrap.sh
+          ruby -c helper/image_helper.rb
+          ruby -c helper/guest_cinc.rb
+          ruby -c test/fixtures.rb
 
   gem:
     name: Gem smoke (Ruby ${{ matrix.ruby }})
@@ -81,7 +81,7 @@ jobs:
           (cd core && gem build test-kitchen.gemspec --output test-kitchen.gem)
           gem install ./core/test-kitchen.gem --no-document
           docker build -t kitchen-raw-image:ci helper
-          test/fixtures.sh "$RUNNER_TEMP"
+          ruby test/fixtures.rb "$RUNNER_TEMP"
       - name: Exercise Kitchen lifecycle
         run: |
           helper=$(docker image inspect kitchen-raw-image:ci --format '{{.Id}}')

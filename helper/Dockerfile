@@ -4,8 +4,8 @@ ARG BASE_IMAGE=ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6
 FROM ${CINC_IMAGE} AS cinc
 FROM ${BASE_IMAGE}
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    binutils e2fsprogs fdisk jq util-linux xz-utils && rm -rf /var/lib/apt/lists/*
+    binutils e2fsprogs fdisk util-linux xz-utils && rm -rf /var/lib/apt/lists/*
 COPY --from=cinc /opt/cinc /opt/cinc
-COPY image-helper /usr/local/bin/image-helper
+COPY image_helper.rb guest_cinc.rb /usr/local/lib/kitchen/
 RUN /opt/cinc/bin/cinc-client --version
-ENTRYPOINT ["/usr/local/bin/image-helper"]
+ENTRYPOINT ["/opt/cinc/embedded/bin/ruby", "/usr/local/lib/kitchen/image_helper.rb"]

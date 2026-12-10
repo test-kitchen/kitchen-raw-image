@@ -5,14 +5,14 @@ driver:
   source_sha256: <%= ENV.fetch('SOURCE_SHA256').to_json %>
   root_partition: 1
   helper_image: <%= ENV.fetch('HELPER_IMAGE').to_json %>
-  export: haproxy.img.xz
+  export: haproxy.tar
 transport:
   name: raw_image
 provisioner:
   name: raw_image
-  script: bootstrap.sh
   data_path: data
 platforms:
   - name: noble-arm64
 suites:
   - name: haproxy
+    run_list: ['recipe[image_test]']

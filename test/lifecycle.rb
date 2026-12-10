@@ -45,29 +45,18 @@ source_digest = sha(source)
 default_config = {
   "driver" => {
     "name" => "raw_image", "source" => source, "source_sha256" => source_digest, "root_partition" => 1,
-    "helper_image" => helper, "export" => "export.img.xz", "seal_command" => "touch /sealed",
+    "helper_image" => helper, "export" => "export.img.xz", "seal_recipe" => "seal.rb",
   },
   "transport" => { "name" => "raw_image" },
-  "provisioner" => { "name" => "raw_image", "script" => "bootstrap.sh" },
+  "provisioner" => { "name" => "raw_image" },
   "platforms" => [{ "name" => "ubuntu" }],
-  "suites" => [{ "name" => "smoke" }],
+  "suites" => [{ "name" => "smoke", "run_list" => ["recipe[smoke]"], "attributes" => { "fixture_content" => "Cinc wrote this" } }],
 }
-bootstrap = <<~'BASH'
-  #!/bin/bash
-  set -euo pipefail
-  cd /run/kitchen/work
-  mkdir -p cookbooks/smoke/recipes cache
-  echo "file '/opt/converged' do; content 'Cinc wrote this'; end" > cookbooks/smoke/recipes/default.rb
-  cat > client.rb <<'CHEF'
-  cookbook_path ['/run/kitchen/work/cookbooks']
-  file_cache_path '/run/kitchen/work/cache'
-  file_backup_path '/run/kitchen/work/cache/backup'
-  checksum_path '/run/kitchen/work/cache/checksums'
-  lockfile '/run/kitchen/work/cache/client.lock'
-  chef_license 'accept-no-persist'
-  CHEF
-  /opt/cinc/bin/cinc-client -z -c client.rb -o 'recipe[smoke]'
-BASH
+recipe = <<~CHEF
+  file "/opt/converged" do
+    content node["fixture_content"]
+  end
+CHEF
 
 Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   cases = {
@@ -87,9 +76,16 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
 
   work = File.join(root, "lifecycle")
   FileUtils.mkdir(work)
+  upload = File.join(work, "input.txt")
+  File.write(upload, "uploaded fixture")
+  default_config.fetch("provisioner")["uploads"] = { upload => "/opt/output.txt" }
   File.write(File.join(work, "kitchen.yml"), YAML.dump(default_config))
-  script = File.join(work, "bootstrap.sh")
-  File.write(script, bootstrap)
+  cookbook = File.join(work, "data/cookbooks/smoke")
+  FileUtils.mkdir_p(File.join(cookbook, "recipes"))
+  File.write(File.join(cookbook, "metadata.rb"), "name 'smoke'\nversion '0.1.0'\n")
+  recipe_path = File.join(cookbook, "recipes/default.rb")
+  File.write(recipe_path, recipe)
+  File.write(File.join(work, "seal.rb"), 'File.write("/sealed", "")')
   assert(kitchen(core, work, "create"), "create failed")
   assert(kitchen(core, work, "converge"), "converge failed")
   assert(kitchen(core, work, "package"), "package failed")
@@ -106,19 +102,42 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   end
   assert(metadata(image_helper, input_dir) == metadata(image_helper, result_dir), "bytes outside the root partition changed")
   assert(sha(source) == source_digest, "input changed")
-  result = image_helper.run(result_dir, "execute", "grep -Fx 'Cinc wrote this' /opt/converged && test -f /sealed")
-  assert(result.success?, "convergence or sealing did not reach the export")
   puts "PASS create, Cinc converge, seal, export, source digest and partition/bootloader bytes"
+
+  tar_path = File.join(work, "export.tar")
+  config = default_config.merge("driver" => default_config.fetch("driver").merge("export" => tar_path))
+  File.write(File.join(work, "kitchen.yml"), YAML.dump(config))
+  assert(kitchen(core, work, "package"), "tar package failed")
+  members = IO.popen(["tar", "-tf", tar_path], &:read)
+  assert($?.success? && members.lines.map(&:strip) == ["disk.img"], "tar must contain the raw disk image")
+  tar_disk = File.join(root, "tar-disk.img")
+  File.open(tar_disk, "wb") { |file| assert(system("tar", "-xOf", tar_path, "disk.img", out: file), "tar extraction failed") }
+  assert(sha(tar_disk) == sha(Dir.glob("#{work}/.kitchen/raw-image/*/disk.img").fetch(0)), "tar disk differs from the sealed image")
+  File.write(File.join(work, "kitchen.yml"), YAML.dump(default_config))
+  puts "PASS package exported a usable tar containing the sealed disk"
+
+  result = image_helper.run(result_dir, "exec", "/opt/cinc/embedded/bin/ruby", "-e",
+    'abort unless File.read("/opt/converged") == "Cinc wrote this" &&
+      File.read("/opt/output.txt") == "uploaded fixture" && File.file?("/sealed")')
+  assert(result.success?, "convergence or sealing did not reach the export")
+
+  result = image_helper.run(result_dir, "exec", "/opt/cinc/embedded/bin/ruby", "-e",
+    'File.write("/etc/fstab.real", "storage /boot ext4 defaults 0 2\n");
+      File.unlink("/etc/fstab") if File.exist?("/etc/fstab");
+      File.symlink("/etc/fstab.real", "/etc/fstab")')
+  assert(result.success?, "could not set up symlinked fstab")
+  assert(!image_helper.run(result_dir, "inspect").success?, "symlinked fstab allowed a separate /boot")
+  puts "PASS symlinked fstab still enforces the single-root layout"
 
   shim_dir = File.join(work, "shim")
   FileUtils.mkdir(shim_dir)
   ready = File.join(work, "compressing")
-  File.write(File.join(shim_dir, "xz"), <<~'SH', mode: "w", perm: 0o755)
-    #!/bin/sh
-    printf 'partial export'
-    touch "$RAW_IMAGE_TEST_MARKER"
-    exec sleep 60
-  SH
+  File.write(File.join(shim_dir, "xz"), <<~RUBY, mode: "w", perm: 0o755)
+    #!#{RbConfig.ruby}
+    print "partial export"
+    File.write(ENV.fetch("RAW_IMAGE_TEST_MARKER"), "")
+    sleep 60
+  RUBY
   env = { "PATH" => "#{shim_dir}:#{ENV.fetch('PATH')}", "RAW_IMAGE_TEST_MARKER" => ready }
   pid = Process.spawn(env, RbConfig.ruby, File.join(core, "bin/kitchen"), "package", "smoke", chdir: work)
   begin
@@ -134,7 +153,7 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
     end
   end
   assert(sha(exported) == previous, "interrupted package replaced the previous export")
-  assert(Dir.glob("#{work}/.raw-image-*.xz").empty?, "partial export remained")
+  assert(Dir.glob("#{work}/.raw-image-*").empty?, "partial export remained")
   puts "PASS interrupted export preserved the previous output and removed the temporary file"
 
   alternate = File.join(root, "alternate.img")
@@ -148,7 +167,7 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   File.write(File.join(work, "kitchen.yml"), YAML.dump(default_config))
   puts "PASS source path and checksum drift rejected"
 
-  File.write(script, "#!/bin/sh\ntouch /partial\nexit 42\n")
+  File.write(recipe_path, 'raise "intentional convergence failure"')
   assert(!kitchen(core, work, "converge"), "failing convergence succeeded")
   assert(!kitchen(core, work, "package"), "failed work was packaged")
   private_image = Dir.glob("#{work}/.kitchen/raw-image/*/disk.img").fetch(0)
@@ -158,7 +177,7 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
 
   assert(kitchen(core, work, "destroy"), "destroy failed")
   assert(!File.exist?(private_image), "destroy retained the work image")
-  assert(sha(exported) == previous, "destroy removed the export")
+  assert(sha(exported) == previous && File.file?(tar_path), "destroy removed an export")
   puts "PASS destroy removed the private image and retained the export"
 
   # The compressed source takes a different checksum and copy path.

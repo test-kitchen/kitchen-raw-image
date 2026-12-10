@@ -90,7 +90,7 @@ module Kitchen
       def converge(directory)
         marker = File.join(directory, "converged")
         FileUtils.rm_f(marker)
-        yield
+        yield directory
         File.write(marker, "")
       end
 
@@ -112,15 +112,19 @@ module Kitchen
       def export(directory, destination, source)
         parent = File.realpath(File.dirname(destination))
         target = File.join(parent, File.basename(destination))
-        unless target.end_with?(".img.xz") && !target.start_with?("#{@root}/")
-          raise ActionFailed, "Export must be an .img.xz outside the image workspace"
+        unless target.end_with?(".img.xz", ".tar") && !target.start_with?("#{@root}/")
+          raise ActionFailed, "Export must be an .img.xz or .tar outside the image workspace"
         end
         if target == source || (File.exist?(target) && File.exist?(source) && File.identical?(target, source))
           raise ActionFailed, "Export would overwrite the source image"
         end
 
-        Tempfile.create([".raw-image-", ".xz"], parent) do |candidate|
-          xz("-zc", "-T0", "--", File.join(directory, "disk.img"), out: candidate)
+        Tempfile.create(".raw-image-", parent) do |candidate|
+          if target.end_with?(".tar")
+            stream({}, "tar", "-C", directory, "-cf", "-", "disk.img", out: candidate)
+          else
+            xz("-zc", "-T0", "--", File.join(directory, "disk.img"), out: candidate)
+          end
           candidate.fsync
           File.rename(candidate.path, target)
         end
@@ -138,10 +142,14 @@ module Kitchen
       end
 
       def xz(*args, out:)
-        pid = Process.spawn({ "XZ_DEFAULTS" => nil, "XZ_OPT" => nil }, "xz", *args, out: out)
+        stream({ "XZ_DEFAULTS" => nil, "XZ_OPT" => nil }, "xz", *args, out: out)
+      end
+
+      def stream(env, command, *args, out:)
+        pid = Process.spawn(env, command, *args, out: out)
         _, result = Process.wait2(pid)
         pid = nil
-        raise ActionFailed, "xz failed (#{result})" unless result.success?
+        raise ActionFailed, "#{command} failed (#{result})" unless result.success?
       ensure
         if pid
           begin

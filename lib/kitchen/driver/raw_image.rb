@@ -16,7 +16,7 @@ module Kitchen
       default_config :root_partition, nil
       default_config :helper_image, nil
       default_config :export, nil
-      default_config :seal_command, nil
+      default_config :seal_recipe, nil
 
       def with_instance_lifecycle(&block)
         workspace.synchronize(&block)
@@ -54,8 +54,11 @@ module Kitchen
           end
 
           destination = local_path(config[:export], "export")
-          command = config[:seal_command]
-          run_helper(directory, "execute", command) if command && !command.empty?
+          if config[:seal_recipe]
+            seal = local_path(config[:seal_recipe], "seal_recipe")
+            FileUtils.copy_file(seal, File.join(directory, "staging", "seal.rb"))
+            run_helper(directory, "exec", "/opt/cinc/embedded/bin/ruby", "/run/kitchen/seal.rb")
+          end
           run_helper(directory, "inspect")
           info("Exported #{workspace.export(directory, destination, state.fetch(:raw_image_source))}")
         end
@@ -86,6 +89,13 @@ module Kitchen
         @helper ||= Kitchen::RawImage::Helper.new(config[:helper_image], config[:root_partition])
       end
 
+      def run_helper(directory, operation, *arguments)
+        result = helper.run(directory, operation, *arguments)
+        raise ActionFailed, "Image helper #{operation} failed (#{result})" unless result.success?
+      rescue SystemCallError => e
+        raise ActionFailed, e.message
+      end
+
       private
 
       def workspace
@@ -96,13 +106,6 @@ module Kitchen
         raise ActionFailed, "Set the #{setting} path" unless value.is_a?(String) && !value.empty?
 
         File.expand_path(value, config[:kitchen_root])
-      end
-
-      def run_helper(directory, operation, *arguments)
-        result = helper.run(directory, operation, *arguments)
-        raise ActionFailed, "Image helper #{operation} failed (#{result})" unless result.success?
-      rescue SystemCallError => e
-        raise ActionFailed, e.message
       end
     end
   end
