@@ -52,11 +52,11 @@ bundle exec kitchen destroy
 ```
 
 Package requires successful convergence, runs the optional Ruby `seal_recipe`,
-then unmounts before writing the export. Successful package atomically replaces the
+then unmounts before writing the export. Packaging atomically replaces the
 configured export. A failure leaves the previous export and the private work
 image available. Destroy removes the private image and its staging files.
-Set `driver.export` to a `.tar` path to package the sealed disk as the archive’s single
-`disk.img` member. The `.img.xz` format is also supported.
+Set `driver.export` to a `.tar` path to place the sealed disk in the archive
+as a single `disk.img` member. The `.img.xz` format is also supported.
 
 ## HAProxy cookbook smoke test
 
