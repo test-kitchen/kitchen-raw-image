@@ -58,7 +58,7 @@ then unmounts before compressing. Successful package atomically replaces the
 configured export. A failure leaves the previous export and the private work
 image available. Destroy removes the private image and its staging files.
 
-### HAProxy cookbook smoke test
+## HAProxy cookbook smoke test
 
 Copy `test/haproxy` to a temporary directory. Under its `data/cookbooks`,
 stage the Sous Chefs `haproxy` cookbook at

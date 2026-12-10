@@ -1,3 +1,4 @@
+---
 driver:
   name: raw_image
   source: <%= ENV.fetch('SOURCE_IMAGE').to_json %>
