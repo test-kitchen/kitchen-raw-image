@@ -32,6 +32,8 @@ module Kitchen
           "--mount", bind(disk, "/disk.img", read_only: read_only),
           "--mount", bind(staging, "/staging"),
         ]
+        # The Docker AppArmor profile denies loop filesystem mounts.
+        argv += ["--security-opt", "apparmor=unconfined"] if apparmor_enabled?
         argv += ["--network", "none"] if read_only
         pid = Process.spawn(*argv, @image, operation, root_partition, *arguments, out: out)
         _, result = Process.wait2(pid)
@@ -45,6 +47,11 @@ module Kitchen
       end
 
       private
+
+      def apparmor_enabled?
+        output = IO.popen(["docker", "info", "--format", "{{range .SecurityOptions}}{{println .}}{{end}}"], &:read)
+        output.lines.any? { |option| option.start_with?("name=apparmor") }
+      end
 
       def bind(source, destination, read_only: false)
         # --mount parses CSV, including commas and quotes in host paths.
