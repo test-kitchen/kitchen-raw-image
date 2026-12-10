@@ -15,8 +15,8 @@ module Kitchen
         unless partition.to_s == "disk" || partition_number?(partition)
           raise ActionFailed, "Set root_partition to a positive partition number or 'disk'"
         end
-        unless %w[linux/arm64 linux/amd64].include?(platform)
-          raise ActionFailed, "helper_platform must be linux/arm64 or linux/amd64"
+        unless platform.is_a?(String) && /\Alinux\/[a-z0-9]+(?:\/[a-z0-9]+)?\z/.match?(platform)
+          raise ActionFailed, "helper_platform must be a Linux Docker platform, such as linux/amd64 or linux/arm/v7"
         end
         unless mounts.is_a?(Hash) && mounts.all? { |path, number| mount_path?(path.to_s) && partition_number?(number) }
           raise ActionFailed, "mounts must map absolute guest directories to positive partition numbers"

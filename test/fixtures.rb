@@ -9,7 +9,9 @@ end
 
 destination = File.realpath(ARGV.fetch(0))
 Dir.mktmpdir("raw-image-root") do |root|
-  container = IO.popen(%w[docker create ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391], &:read).strip
+  docker = %w[docker create]
+  docker += ["--platform", ENV.fetch("RAW_IMAGE_TEST_PLATFORM")] if ENV["RAW_IMAGE_TEST_PLATFORM"]
+  container = IO.popen([*docker, "ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"], &:read).strip
   abort "Could not create test root container" unless $?.success?
 
   begin

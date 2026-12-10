@@ -68,9 +68,19 @@ jobs:
           - arch: ARM64
             runner: ubuntu-24.04-arm
             platform: linux/arm64
+            target: cinc-helper
           - arch: AMD64
             runner: ubuntu-24.04
             platform: linux/amd64
+            target: cinc-helper
+          - arch: ARMv7 on QEMU
+            runner: ubuntu-24.04
+            platform: linux/arm/v7
+            target: shell-helper
+    env:
+      RAW_IMAGE_TEST_PLATFORM: ${{ matrix.platform }}
+      RAW_IMAGE_TEST_SHELL_ONLY: ${{ matrix.target == 'shell-helper' }}
+      HELPER_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
       - uses: ruby/setup-ruby@v1
@@ -86,15 +96,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fdisk dosfstools e2fsprogs xz-utils
           sudo modprobe loop
+      - name: Set up ARM emulation
+        if: matrix.platform == 'linux/arm/v7'
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm
       - name: Build helper and test images
         run: |
           (cd core && gem build test-kitchen.gemspec --output test-kitchen.gem)
           gem install ./core/test-kitchen.gem --no-document
-          docker build -t kitchen-raw-image:ci helper
+          docker build --platform "$RAW_IMAGE_TEST_PLATFORM" \
+            --target "$HELPER_TARGET" -t kitchen-raw-image:ci helper
           ruby test/fixtures.rb "$RUNNER_TEMP"
       - name: Exercise Kitchen lifecycle
-        env:
-          RAW_IMAGE_TEST_PLATFORM: ${{ matrix.platform }}
         run: |
           helper=$(docker image inspect kitchen-raw-image:ci --format '{{.Id}}')
           ruby test/lifecycle.rb core "$helper" \

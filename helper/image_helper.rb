@@ -4,7 +4,6 @@ require "digest"
 require "fileutils"
 require "json"
 require "open3"
-require "rbconfig"
 
 class ImageHelper
   DISK = "/disk.img"
@@ -14,7 +13,6 @@ class ImageHelper
   RUNTIME = "/run/kitchen"
   RUBY = "#{CINC}/embedded/bin/ruby"
   FILESYSTEMS = { "ext2" => "", "ext3" => ",noload", "ext4" => ",noload", "vfat" => "" }.freeze
-  MACHINES = { "aarch64" => "AArch64", "x86_64" => "Advanced Micro Devices X86-64" }.freeze
 
   def initialize(operation, partition, layout = {})
     @operation = operation
@@ -153,9 +151,11 @@ class ImageHelper
   end
 
   def validate_root
-    machine = MACHINES.fetch(RbConfig::CONFIG.fetch("host_cpu"))
-    unless capture("readelf", "-h", guest_path("/bin/sh")).match?(/Machine:\s+#{Regexp.escape(machine)}$/)
-      raise "Guest architecture does not match the helper (#{machine})"
+    helper_architecture = elf_architecture("/bin/sh")
+    guest_architecture = elf_architecture(guest_path("/bin/sh"))
+    unless guest_architecture == helper_architecture
+      raise "Guest shell architecture (#{guest_architecture.join(', ')}) does not match the helper " \
+        "(#{helper_architecture.join(', ')}); build and select a helper for the guest platform"
     end
 
     fstab = begin
@@ -173,6 +173,16 @@ class ImageHelper
         raise "Configure the separate boot filesystem #{path} in driver.mounts"
       end
     end
+  end
+
+  def elf_architecture(path)
+    fields = capture("readelf", "-h", path).lines.filter_map do |line|
+      match = line.match(/\A\s*(?:Class|Data|Machine):\s*(.+?)\s*\z/)
+      match[1] if match
+    end
+    raise "Could not determine ELF architecture for #{path}" unless fields.size == 3
+
+    fields
   end
 
   def range_hash(offset, length)
@@ -225,6 +235,10 @@ class ImageHelper
   end
 
   def mount_cinc
+    unless File.executable?(RUBY)
+      raise "This helper has no Cinc runtime; use provisioner.command without seal_recipe, or build the Cinc helper"
+    end
+
     raise "Missing Linux mount directory /opt" unless File.directory?("#{ROOT}/opt") && !File.symlink?("#{ROOT}/opt")
 
     runtime = "#{ROOT}#{CINC}"

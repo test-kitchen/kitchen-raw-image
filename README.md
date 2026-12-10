@@ -13,7 +13,8 @@ trusted source image and provisioning inputs. Build the helper for the guest's
 architecture and obtain its local image ID.
 
 ```sh
-docker build --platform linux/arm64 -t kitchen-raw-image:local helper
+platform=linux/amd64
+docker build --platform "$platform" -t kitchen-raw-image:local helper
 docker image inspect kitchen-raw-image:local --format '{{.Id}}'
 ```
 
@@ -30,7 +31,7 @@ driver:
   source_sha256: <64-character SHA-256>
   root_partition: 1
   helper_image: sha256:<local helper image ID>
-  helper_platform: linux/arm64
+  helper_platform: linux/amd64
   export: candidate.img.xz
   seal_recipe: seal.rb
 transport:
@@ -39,7 +40,7 @@ provisioner:
   name: raw_image
   data_path: data
 platforms:
-  - name: linux-arm64
+  - name: linux-disk
 suites:
   - name: image
     run_list: ['recipe[my_image]']
@@ -49,6 +50,32 @@ Place cookbook sources under `data/cookbooks`. The provisioner stages its own
 Cinc local-mode configuration and cache, and supplies the suite run list
 and attributes. The helper mounts the pinned Cinc runtime temporarily.
 Guest commands and uploads use the `raw_image` transport.
+
+## Other CPU architectures and QEMU
+
+The default helper includes Cinc for `linux/amd64` and `linux/arm64`.
+For a guest architecture with an available Linux base image, build the
+`shell-helper` target and use `provisioner.command`. For example, a 32-bit
+ARMv7 guest uses:
+
+```sh
+docker build --platform linux/arm/v7 --target shell-helper \
+  -t kitchen-raw-image:armv7 helper
+```
+
+Set `driver.helper_platform` to `linux/arm/v7` and `driver.helper_image` to
+that helper's image ID. Shell-only helpers run commands and uploads. Use a
+Cinc helper for cookbooks or `seal_recipe`.
+
+For cross-architecture builds, configure QEMU user-mode emulation on the
+Docker engine. The engine needs a `binfmt_misc` registration with the `F`
+flag so guest executables can run inside the chroot. Kitchen still needs
+Linux loop mounts and a helper matching the guest architecture. See
+[Docker's multi-platform guide][docker-multi-platform]
+for setup. Use a separate full-system emulator or a target device for
+kernel and boot verification.
+
+[docker-multi-platform]: https://docs.docker.com/build/building/multi-platform/
 
 ## Image layouts and provisioning
 

@@ -62,7 +62,62 @@ recipe = <<~CHEF
   end
 CHEF
 
+def verify_pi_layout(root, core, helper, platform, pi_image, default_config)
+  pi_image = File.realpath(pi_image)
+  before = sha(pi_image)
+  pi_work = File.join(root, "pi-style")
+  FileUtils.mkdir(pi_work)
+  driver = default_config.fetch("driver").merge(
+    "source" => pi_image, "source_sha256" => before, "root_partition" => 2,
+    "export" => "pi.raw", "seal_recipe" => nil
+  )
+  config = default_config.merge("driver" => driver, "provisioner" => {
+    "name" => "raw_image", "command" => "set -e; test ! -e /opt/cinc; echo firmware > /boot/firmware/custom.txt; echo root > /custom.txt",
+  })
+  kitchen_config = File.join(pi_work, "kitchen.yml")
+  overlap = File.join(pi_work, "overlap.img")
+  FileUtils.cp(pi_image, overlap)
+  File.open(overlap, "r+b") do |disk|
+    # Add an unselected MBR partition inside the known-good second partition.
+    disk.seek(446 + 2 * 16)
+    disk.write([0, 0, 0, 0, 0x83, 0, 0, 0, 70000, 1024].pack("C8V2"))
+  end
+  invalid_layout = driver.merge("source" => overlap, "source_sha256" => sha(overlap), "mounts" => { "/boot/firmware" => 1 })
+  File.write(kitchen_config, YAML.dump(config.merge("driver" => invalid_layout)))
+  assert(!kitchen(core, pi_work, "create"), "an overlapping omitted partition was accepted")
+  puts "PASS rejected overlapping data partitions before mounting"
+
+  File.write(kitchen_config, YAML.dump(config))
+  assert(!kitchen(core, pi_work, "create"), "an omitted boot mount was accepted")
+
+  driver["mounts"] = { "/boot/firmware" => 1 }
+  File.write(kitchen_config, YAML.dump(config))
+  assert(kitchen(core, pi_work, "create"), "Pi-style create failed")
+  drifted = config.merge("driver" => driver.merge("mounts" => {}))
+  File.write(kitchen_config, YAML.dump(drifted))
+  assert(!kitchen(core, pi_work, "converge"), "a changed boot mount was accepted")
+  File.write(kitchen_config, YAML.dump(config))
+  assert(kitchen(core, pi_work, "converge"), "shell-only Pi-style converge failed")
+  assert(kitchen(core, pi_work, "package"), "raw Pi-style package failed")
+  assert(kitchen(core, pi_work, "destroy"), "Pi-style destroy failed")
+  assert(sha(pi_image) == before, "Pi-style source changed")
+
+  verify_dir = File.join(root, "pi-export")
+  FileUtils.mkdir_p(File.join(verify_dir, "staging"))
+  FileUtils.cp(File.join(pi_work, "pi.raw"), File.join(verify_dir, "disk.img"))
+  mounted = Kitchen::RawImage::Helper.new(helper, 2, mounts: { "/boot/firmware" => 1 }, platform: platform)
+  result = mounted.run(verify_dir, "execute", 'test "$(cat /boot/firmware/custom.txt)" = firmware && test "$(cat /custom.txt)" = root')
+  assert(result.success?, "boot and root changes did not reach their partitions")
+  puts "PASS separate FAT firmware, root partition 2, shell-only convergence and raw export"
+end
+
 Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
+  if ENV["RAW_IMAGE_TEST_SHELL_ONLY"] == "true"
+    abort "Supply a Pi-style fixture for shell-only verification" unless pi_image
+    verify_pi_layout(root, core, helper, platform, pi_image, default_config)
+    next
+  end
+
   cases = {
     "bad-digest" => { "source_sha256" => "0" * 64 },
     "unsupported" => { "source" => unsupported, "source_sha256" => sha(unsupported) },
@@ -203,52 +258,5 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   assert($?.success? && !loops.include?(File.basename(root)), "a fixture loop device leaked")
   puts "PASS compressed input and helper/loop cleanup"
 
-  if pi_image
-    pi_image = File.realpath(pi_image)
-    before = sha(pi_image)
-    pi_work = File.join(root, "pi-style")
-    FileUtils.mkdir(pi_work)
-    driver = default_config.fetch("driver").merge(
-      "source" => pi_image, "source_sha256" => before, "root_partition" => 2,
-      "export" => "pi.raw", "seal_recipe" => nil
-    )
-    config = default_config.merge("driver" => driver, "provisioner" => {
-      "name" => "raw_image", "command" => "set -e; test ! -e /opt/cinc; echo firmware > /boot/firmware/custom.txt; echo root > /custom.txt",
-    })
-    kitchen_config = File.join(pi_work, "kitchen.yml")
-    overlap = File.join(pi_work, "overlap.img")
-    FileUtils.cp(pi_image, overlap)
-    File.open(overlap, "r+b") do |disk|
-      # Add an unselected MBR partition inside the known-good second partition.
-      disk.seek(446 + 2 * 16)
-      disk.write([0, 0, 0, 0, 0x83, 0, 0, 0, 70000, 1024].pack("C8V2"))
-    end
-    invalid_layout = driver.merge("source" => overlap, "source_sha256" => sha(overlap), "mounts" => { "/boot/firmware" => 1 })
-    File.write(kitchen_config, YAML.dump(config.merge("driver" => invalid_layout)))
-    assert(!kitchen(core, pi_work, "create"), "an overlapping omitted partition was accepted")
-    puts "PASS rejected overlapping data partitions before mounting"
-
-    File.write(kitchen_config, YAML.dump(config))
-    assert(!kitchen(core, pi_work, "create"), "an omitted boot mount was accepted")
-
-    driver["mounts"] = { "/boot/firmware" => 1 }
-    File.write(kitchen_config, YAML.dump(config))
-    assert(kitchen(core, pi_work, "create"), "Pi-style create failed")
-    drifted = config.merge("driver" => driver.merge("mounts" => {}))
-    File.write(kitchen_config, YAML.dump(drifted))
-    assert(!kitchen(core, pi_work, "converge"), "a changed boot mount was accepted")
-    File.write(kitchen_config, YAML.dump(config))
-    assert(kitchen(core, pi_work, "converge"), "shell-only Pi-style converge failed")
-    assert(kitchen(core, pi_work, "package"), "raw Pi-style package failed")
-    assert(kitchen(core, pi_work, "destroy"), "Pi-style destroy failed")
-    assert(sha(pi_image) == before, "Pi-style source changed")
-
-    verify_dir = File.join(root, "pi-export")
-    FileUtils.mkdir_p(File.join(verify_dir, "staging"))
-    FileUtils.cp(File.join(pi_work, "pi.raw"), File.join(verify_dir, "disk.img"))
-    mounted = Kitchen::RawImage::Helper.new(helper, 2, mounts: { "/boot/firmware" => 1 }, platform: platform)
-    result = mounted.run(verify_dir, "execute", 'test "$(cat /boot/firmware/custom.txt)" = firmware && test "$(cat /custom.txt)" = root')
-    assert(result.success?, "boot and root changes did not reach their partitions")
-    puts "PASS separate FAT firmware, root partition 2, shell-only convergence and raw export"
-  end
+  verify_pi_layout(root, core, helper, platform, pi_image, default_config) if pi_image
 end
