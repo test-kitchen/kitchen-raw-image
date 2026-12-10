@@ -24,6 +24,22 @@ Dir.mktmpdir("raw-image-root") do |root|
     abort "Could not partition fixture" unless $?.success?
 
     run("sudo", "mkfs.ext4", "-q", "-F", "-d", root, "-E", "offset=1048576", image, "97792")
+
+    # A Pi-style image has a FAT firmware partition before the Linux root.
+    IO.popen(["sudo", "tee", File.join(root, "etc/fstab")], "w", out: File::NULL) do |file|
+      file.write("LABEL=system-boot /boot/firmware vfat defaults 0 2\n")
+    end
+    abort "Could not write fixture fstab" unless $?.success?
+
+    pi_image = File.join(destination, "pi-style.img")
+    File.open(pi_image, "wb") { |file| file.truncate(416 * 1024 * 1024) }
+    IO.popen(["sfdisk", pi_image], "w") do |fd|
+      fd.write("label: dos\nstart=2048, size=65536, type=c\nstart=67584, size=782336, type=83\n")
+    end
+    abort "Could not partition Pi-style fixture" unless $?.success?
+
+    run("mkfs.vfat", "-n", "system-boot", "--offset=2048", pi_image, "32768")
+    run("sudo", "mkfs.ext4", "-q", "-F", "-d", root, "-E", "offset=34603008", pi_image, "97792")
     File.open(File.join(destination, "unsupported.img"), "wb") { |file| file.truncate(32 * 1024 * 1024) }
   ensure
     run("docker", "rm", container, out: File::NULL)

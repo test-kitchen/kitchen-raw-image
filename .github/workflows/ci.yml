@@ -59,8 +59,18 @@ jobs:
           '
 
   lifecycle:
-    name: ARM64 image lifecycle
-    runs-on: ubuntu-24.04-arm
+    name: ${{ matrix.arch }} image lifecycle
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: ARM64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - arch: AMD64
+            runner: ubuntu-24.04
+            platform: linux/amd64
     steps:
       - uses: actions/checkout@v7
       - uses: ruby/setup-ruby@v1
@@ -74,7 +84,7 @@ jobs:
       - name: Install disk image tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y fdisk e2fsprogs xz-utils
+          sudo apt-get install -y fdisk dosfstools e2fsprogs xz-utils
           sudo modprobe loop
       - name: Build helper and test images
         run: |
@@ -83,7 +93,10 @@ jobs:
           docker build -t kitchen-raw-image:ci helper
           ruby test/fixtures.rb "$RUNNER_TEMP"
       - name: Exercise Kitchen lifecycle
+        env:
+          RAW_IMAGE_TEST_PLATFORM: ${{ matrix.platform }}
         run: |
           helper=$(docker image inspect kitchen-raw-image:ci --format '{{.Id}}')
           ruby test/lifecycle.rb core "$helper" \
-            "$RUNNER_TEMP/fixture.img" "$RUNNER_TEMP/unsupported.img"
+            "$RUNNER_TEMP/fixture.img" "$RUNNER_TEMP/unsupported.img" \
+            "$RUNNER_TEMP/pi-style.img"

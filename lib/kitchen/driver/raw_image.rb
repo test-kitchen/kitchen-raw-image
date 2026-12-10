@@ -14,7 +14,9 @@ module Kitchen
       default_config :source, nil
       default_config :source_sha256, nil
       default_config :root_partition, nil
+      default_config :mounts, {}
       default_config :helper_image, nil
+      default_config :helper_platform, "linux/arm64"
       default_config :export, nil
       default_config :seal_recipe, nil
 
@@ -30,9 +32,11 @@ module Kitchen
             work_directory(state)
           else
             workspace.create(state, source, config[:source_sha256]) do |directory|
-              run_helper(directory, "inspect")
+              run_helper(directory, helper.mounts.empty? ? "inspect" : "prepare")
               state[:raw_image_partition] = helper.root_partition
+              state[:raw_image_mounts] = helper.mounts
               state[:raw_image_helper] = config[:helper_image]
+              state[:raw_image_platform] = helper.platform
             end
           end
         end
@@ -42,7 +46,9 @@ module Kitchen
         with_instance_lifecycle do
           workspace.destroy(state)
           state.delete(:raw_image_partition)
+          state.delete(:raw_image_mounts)
           state.delete(:raw_image_helper)
+          state.delete(:raw_image_platform)
         end
       end
 
@@ -78,6 +84,11 @@ module Kitchen
           raise ActionFailed, "Root partition does not match the created instance"
         end
 
+        unless state.fetch(:raw_image_mounts, {}).transform_keys(&:to_s) == helper.mounts &&
+            state.fetch(:raw_image_platform, "linux/arm64") == helper.platform
+          raise ActionFailed, "Mounts or helper platform differ from the created instance; destroy and create the instance"
+        end
+
         unless state[:raw_image_helper] == config[:helper_image]
           raise ActionFailed, "Helper image does not match the created instance"
         end
@@ -86,7 +97,8 @@ module Kitchen
       end
 
       def helper
-        @helper ||= Kitchen::RawImage::Helper.new(config[:helper_image], config[:root_partition])
+        @helper ||= Kitchen::RawImage::Helper.new(config[:helper_image], config[:root_partition],
+          mounts: config[:mounts], platform: config[:helper_platform])
       end
 
       def run_helper(directory, operation, *arguments)

@@ -1,22 +1,27 @@
 # kitchen-raw-image
 
-Use Test Kitchen to customise a local ARM64 Linux disk image and package a
-sealed copy. V1 accepts a 512-byte-sector MBR or GPT image with one ext4
-partition containing the root filesystem and `/boot`.
+Use Test Kitchen to customise a local raw Linux disk image and package a
+copy for flashing or deployment. The driver preserves the original image and
+works on a private copy. It supports 512-byte-sector MBR and GPT layouts with
+an ext2, ext3 or ext4 root filesystem. Select additional ext or FAT partitions
+explicitly when the guest uses a separate boot or data filesystem. For a raw
+filesystem with no partition table, use `root_partition: disk`.
 
-On macOS, select the local ARM64 Docker Desktop context. The helper uses
-temporary Linux mounts and loop devices inside Docker. Use a trusted source
-image and cookbooks. Build the helper and obtain its local image ID.
+Use a local Linux Docker engine or Docker Desktop. The Docker engine needs
+Linux loop mounts and support for running the guest's architecture. Use a
+trusted source image and provisioning inputs. Build the helper for the guest's
+architecture and obtain its local image ID.
 
 ```sh
 docker build --platform linux/arm64 -t kitchen-raw-image:local helper
 docker image inspect kitchen-raw-image:local --format '{{.Id}}'
 ```
 
-Include the plugin in the project's Gemfile. Set the input checksum over the
-file as supplied, including compression for `.img.xz`. Use an explicit
-partition number, such as `1`, and put the export outside the private
-workspace.
+Use `linux/arm64` for ARM64 or `linux/amd64` for x86-64. Match the platform
+you built in `driver.helper_platform`, which defaults to `linux/arm64`.
+Include the plugin in the project's Gemfile and set the input checksum over
+the file as supplied, including compression for `.xz` inputs. Set the root
+partition number and put the export outside the private workspace.
 
 ```yaml
 driver:
@@ -25,6 +30,7 @@ driver:
   source_sha256: <64-character SHA-256>
   root_partition: 1
   helper_image: sha256:<local helper image ID>
+  helper_platform: linux/arm64
   export: candidate.img.xz
   seal_recipe: seal.rb
 transport:
@@ -33,7 +39,7 @@ provisioner:
   name: raw_image
   data_path: data
 platforms:
-  - name: noble-arm64
+  - name: linux-arm64
 suites:
   - name: image
     run_list: ['recipe[my_image]']
@@ -43,6 +49,38 @@ Place cookbook sources under `data/cookbooks`. The provisioner stages its own
 Cinc local-mode configuration and cache, and supplies the suite run list
 and attributes. The helper mounts the pinned Cinc runtime temporarily.
 Guest commands and uploads use the `raw_image` transport.
+
+## Image layouts and provisioning
+
+For a Raspberry Pi Ubuntu image with firmware on partition 1 and root on
+partition 2, use these settings in the `driver` configuration. Check the
+partition numbers and guest mount paths for your exact image first.
+
+```yaml
+root_partition: 2
+mounts:
+  /boot/firmware: 1
+```
+
+For Armbian, use the partition containing the ext root and configure any
+separate boot mount at its guest path. Use the supplied `.img.xz` directly,
+or decompress other archive formats first. Kitchen creates missing mount
+directories on the private copy. It leaves partitions you omit
+unmounted. Filesystems outside the list above, encrypted roots, and disk
+images without a runnable Linux guest require a different workflow.
+
+To provision without a cookbook or a guest Cinc runtime, set an optional
+`command`. It runs in the guest via `/bin/sh` and must succeed before Kitchen
+will package the image. Use `uploads` to stage a local file or script if
+needed. This example sets a hostname on the root partition.
+
+```yaml
+provisioner:
+  name: raw_image
+  command: 'printf "%s\n" example > /etc/hostname'
+```
+
+## Build and export
 
 ```sh
 bundle exec kitchen create
@@ -55,8 +93,10 @@ Package requires successful convergence, runs the optional Ruby `seal_recipe`,
 then unmounts before writing the export. Packaging atomically replaces the
 configured export. A failure leaves the previous export and the private work
 image available. Destroy removes the private image and its staging files.
-Set `driver.export` to a `.tar` path to place the sealed disk in the archive
-as a single `disk.img` member. The `.img.xz` format is also supported.
+Use `.img` or `.raw` for a directly flashable image, `.img.xz` or `.raw.xz`
+for XZ compression, or `.tar` for an archive with one `disk.img` member.
+Kitchen does not boot the export. Verify firmware and boot behaviour on the
+target board or in a compatible emulator.
 
 ## HAProxy cookbook smoke test
 

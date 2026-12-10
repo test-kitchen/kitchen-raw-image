@@ -10,8 +10,8 @@ require "timeout"
 require "tmpdir"
 require "yaml"
 
-core, helper, source, unsupported = ARGV
-abort "usage: test/lifecycle.rb CORE HELPER_ID ARM64_EXT4.img UNSUPPORTED.img" unless unsupported
+core, helper, source, unsupported, pi_image = ARGV
+abort "usage: test/lifecycle.rb CORE HELPER_ID ROOT.img UNSUPPORTED.img [PI_STYLE.img]" unless unsupported
 
 core, source, unsupported = [core, source, unsupported].map { |path| File.realpath(path) }
 ENV["RUBYLIB"] = [File.expand_path("../lib", __dir__), File.join(core, "lib")].join(File::PATH_SEPARATOR)
@@ -42,10 +42,11 @@ def metadata(helper, directory)
 end
 
 source_digest = sha(source)
+platform = ENV.fetch("RAW_IMAGE_TEST_PLATFORM", "linux/arm64")
 default_config = {
   "driver" => {
     "name" => "raw_image", "source" => source, "source_sha256" => source_digest, "root_partition" => 1,
-    "helper_image" => helper, "export" => "export.img.xz", "seal_recipe" => "seal.rb",
+    "helper_image" => helper, "helper_platform" => platform, "export" => "export.img.xz", "seal_recipe" => "seal.rb",
   },
   "transport" => { "name" => "raw_image" },
   "provisioner" => { "name" => "raw_image" },
@@ -55,6 +56,9 @@ default_config = {
 recipe = <<~CHEF
   file "/opt/converged" do
     content node["fixture_content"]
+  end
+  file "/opt/from-staging" do
+    content File.read("/run/kitchen/work/cookbook-input.txt")
   end
 CHEF
 
@@ -78,7 +82,9 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   FileUtils.mkdir(work)
   upload = File.join(work, "input.txt")
   File.write(upload, "uploaded fixture")
-  default_config.fetch("provisioner")["uploads"] = { upload => "/opt/output.txt" }
+  staged = File.join(work, "staged.txt")
+  File.write(staged, "cookbook input")
+  default_config.fetch("provisioner")["uploads"] = { upload => "/opt/output.txt", staged => "/run/kitchen/work/cookbook-input.txt" }
   File.write(File.join(work, "kitchen.yml"), YAML.dump(default_config))
   cookbook = File.join(work, "data/cookbooks/smoke")
   FileUtils.mkdir_p(File.join(cookbook, "recipes"))
@@ -92,7 +98,7 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
 
   exported = File.join(work, "export.img.xz")
   previous = sha(exported)
-  image_helper = Kitchen::RawImage::Helper.new(helper, 1)
+  image_helper = Kitchen::RawImage::Helper.new(helper, 1, platform: platform)
   input_dir = File.join(root, "source")
   result_dir = File.join(root, "result")
   [input_dir, result_dir].each { |dir| FileUtils.mkdir_p(File.join(dir, "staging")) }
@@ -117,7 +123,7 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   puts "PASS package exported a usable tar containing the sealed disk"
 
   result = image_helper.run(result_dir, "exec", "/opt/cinc/embedded/bin/ruby", "-e",
-    'abort unless File.read("/opt/converged") == "Cinc wrote this" &&
+    'abort unless File.read("/opt/converged") == "Cinc wrote this" && File.read("/opt/from-staging") == "cookbook input" &&
       File.read("/opt/output.txt") == "uploaded fixture" && File.file?("/sealed")')
   assert(result.success?, "convergence or sealing did not reach the export")
 
@@ -196,4 +202,53 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
                     "cat /sys/block/loop*/loop/backing_file 2>/dev/null || true"], &:read)
   assert($?.success? && !loops.include?(File.basename(root)), "a fixture loop device leaked")
   puts "PASS compressed input and helper/loop cleanup"
+
+  if pi_image
+    pi_image = File.realpath(pi_image)
+    before = sha(pi_image)
+    pi_work = File.join(root, "pi-style")
+    FileUtils.mkdir(pi_work)
+    driver = default_config.fetch("driver").merge(
+      "source" => pi_image, "source_sha256" => before, "root_partition" => 2,
+      "export" => "pi.raw", "seal_recipe" => nil
+    )
+    config = default_config.merge("driver" => driver, "provisioner" => {
+      "name" => "raw_image", "command" => "set -e; test ! -e /opt/cinc; echo firmware > /boot/firmware/custom.txt; echo root > /custom.txt",
+    })
+    kitchen_config = File.join(pi_work, "kitchen.yml")
+    overlap = File.join(pi_work, "overlap.img")
+    FileUtils.cp(pi_image, overlap)
+    File.open(overlap, "r+b") do |disk|
+      # Add an unselected MBR partition inside the known-good second partition.
+      disk.seek(446 + 2 * 16)
+      disk.write([0, 0, 0, 0, 0x83, 0, 0, 0, 70000, 1024].pack("C8V2"))
+    end
+    invalid_layout = driver.merge("source" => overlap, "source_sha256" => sha(overlap), "mounts" => { "/boot/firmware" => 1 })
+    File.write(kitchen_config, YAML.dump(config.merge("driver" => invalid_layout)))
+    assert(!kitchen(core, pi_work, "create"), "an overlapping omitted partition was accepted")
+    puts "PASS rejected overlapping data partitions before mounting"
+
+    File.write(kitchen_config, YAML.dump(config))
+    assert(!kitchen(core, pi_work, "create"), "an omitted boot mount was accepted")
+
+    driver["mounts"] = { "/boot/firmware" => 1 }
+    File.write(kitchen_config, YAML.dump(config))
+    assert(kitchen(core, pi_work, "create"), "Pi-style create failed")
+    drifted = config.merge("driver" => driver.merge("mounts" => {}))
+    File.write(kitchen_config, YAML.dump(drifted))
+    assert(!kitchen(core, pi_work, "converge"), "a changed boot mount was accepted")
+    File.write(kitchen_config, YAML.dump(config))
+    assert(kitchen(core, pi_work, "converge"), "shell-only Pi-style converge failed")
+    assert(kitchen(core, pi_work, "package"), "raw Pi-style package failed")
+    assert(kitchen(core, pi_work, "destroy"), "Pi-style destroy failed")
+    assert(sha(pi_image) == before, "Pi-style source changed")
+
+    verify_dir = File.join(root, "pi-export")
+    FileUtils.mkdir_p(File.join(verify_dir, "staging"))
+    FileUtils.cp(File.join(pi_work, "pi.raw"), File.join(verify_dir, "disk.img"))
+    mounted = Kitchen::RawImage::Helper.new(helper, 2, mounts: { "/boot/firmware" => 1 }, platform: platform)
+    result = mounted.run(verify_dir, "execute", 'test "$(cat /boot/firmware/custom.txt)" = firmware && test "$(cat /custom.txt)" = root')
+    assert(result.success?, "boot and root changes did not reach their partitions")
+    puts "PASS separate FAT firmware, root partition 2, shell-only convergence and raw export"
+  end
 end

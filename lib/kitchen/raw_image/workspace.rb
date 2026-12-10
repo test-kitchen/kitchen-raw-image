@@ -37,9 +37,7 @@ module Kitchen
 
       def create(state, source, expected)
         path = File.realpath(source)
-        unless File.file?(path) && (source.end_with?(".img") || source.end_with?(".img.xz"))
-          raise ActionFailed, "Source must be a local .img or .img.xz file"
-        end
+        raise ActionFailed, "Source must be a local raw disk image or .xz file" unless File.file?(path)
         unless /\A[0-9a-f]{64}\z/i.match?(expected.to_s)
           raise ActionFailed, "An expected SHA-256 digest is required"
         end
@@ -112,8 +110,8 @@ module Kitchen
       def export(directory, destination, source)
         parent = File.realpath(File.dirname(destination))
         target = File.join(parent, File.basename(destination))
-        unless target.end_with?(".img.xz", ".tar") && !target.start_with?("#{@root}/")
-          raise ActionFailed, "Export must be an .img.xz or .tar outside the image workspace"
+        unless target.end_with?(".img", ".raw", ".img.xz", ".raw.xz", ".tar") && !target.start_with?("#{@root}/")
+          raise ActionFailed, "Export must be a raw image, .xz-compressed image or .tar outside the image workspace"
         end
         if target == source || (File.exist?(target) && File.exist?(source) && File.identical?(target, source))
           raise ActionFailed, "Export would overwrite the source image"
@@ -122,8 +120,10 @@ module Kitchen
         Tempfile.create(".raw-image-", parent) do |candidate|
           if target.end_with?(".tar")
             stream({}, "tar", "-C", directory, "-cf", "-", "disk.img", out: candidate)
-          else
+          elsif target.end_with?(".xz")
             xz("-zc", "-T0", "--", File.join(directory, "disk.img"), out: candidate)
+          else
+            IO.copy_stream(File.join(directory, "disk.img"), candidate)
           end
           candidate.fsync
           File.rename(candidate.path, target)

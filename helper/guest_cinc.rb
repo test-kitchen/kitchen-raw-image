@@ -2,6 +2,9 @@
 
 require "fileutils"
 
+ENV["SYSTEMD_OFFLINE"] = "1"
+exec("/opt/cinc/bin/cinc-client", "-z", *ARGV) unless File.executable?("/usr/bin/dpkg")
+
 policy = "/usr/sbin/policy-rc.d"
 backup = "/usr/sbin/.kitchen-raw-image-policy-rc.d"
 marker = "/run/kitchen/.policy-override"
@@ -21,7 +24,7 @@ begin
   File.write(marker, "", mode: "wx", perm: 0o600)
   File.rename(policy, backup) if File.exist?(policy) || File.symlink?(policy)
   File.write(policy, contents, mode: "wx", perm: 0o755)
-  ENV.update("DEBIAN_FRONTEND" => "noninteractive", "SYSTEMD_OFFLINE" => "1")
+  ENV["DEBIAN_FRONTEND"] = "noninteractive"
   exit(system("/opt/cinc/bin/cinc-client", "-z", *ARGV) ? 0 : 1)
 ensure
   restore.call

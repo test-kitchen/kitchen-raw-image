@@ -4,6 +4,7 @@ require "digest"
 require "fileutils"
 require "json"
 require "open3"
+require "rbconfig"
 
 class ImageHelper
   DISK = "/disk.img"
@@ -12,23 +13,28 @@ class ImageHelper
   CINC = "/opt/cinc"
   RUNTIME = "/run/kitchen"
   RUBY = "#{CINC}/embedded/bin/ruby"
+  FILESYSTEMS = { "ext2" => "", "ext3" => ",noload", "ext4" => ",noload", "vfat" => "" }.freeze
+  MACHINES = { "aarch64" => "AArch64", "x86_64" => "Advanced Micro Devices X86-64" }.freeze
 
-  def initialize(operation, partition)
+  def initialize(operation, partition, layout = {})
     @operation = operation
     @partition = partition
+    @layout = layout
     @mounts = []
   end
 
   def run(args)
-    start, length = geometry
+    start, length = geometry(@partition)
+    extra = @layout.transform_values { |index| geometry(index) }
     prepare_devices
     Dir.mkdir(ROOT)
-    options = "loop,offset=#{start},sizelimit=#{length}"
-    options += ",ro,noload" if %w[inspect metadata].include?(@operation)
-    mount(ROOT, "-t", "ext4", "-o", options, DISK)
+    mount_filesystem(ROOT, start, length, root: true)
+    extra.sort_by { |path, _range| path.count("/") }.each do |path, range|
+      mount_filesystem(mount_target(path), *range)
+    end
     validate_root
     case @operation
-    when "inspect" then nil
+    when "inspect", "prepare" then nil
     when "metadata" then metadata(start, length)
     else
       prepare_chroot
@@ -51,20 +57,59 @@ class ImageHelper
     output
   end
 
-  def geometry
+  def geometry(partition)
+    return [0, File.size(DISK)] if partition == "disk"
+
+    pairs = @partitions ||= data_partitions
+    pairs.fetch("#{DISK}#{partition}") { raise "No data partition at index #{partition}" }
+  end
+
+  def data_partitions
     table = JSON.parse(capture("sfdisk", "--json", DISK)).fetch("partitiontable")
-    parts = table.fetch("partitions")
-    unless %w[dos gpt].include?(table["label"]) && table["unit"] == "sectors" &&
-        table["sectorsize"] == 512 && parts.size == 1 && parts.first["node"] == "#{DISK}#{@partition}"
-      raise "Expected a single MBR or GPT root partition at index #{@partition}"
+    unless %w[dos gpt].include?(table["label"]) && table["unit"] == "sectors" && table["sectorsize"] == 512
+      raise "Expected a 512-byte-sector MBR or GPT disk image"
     end
-    offset, length = parts.first.values_at("start", "size").map { |value| Integer(value) * 512 }
+    entries = table.fetch("partitions").reject do |entry|
+      table["label"] == "dos" && [0x05, 0x0f, 0x85].include?(entry.fetch("type").to_i(16))
+    end
+    ranges = entries.to_h { |entry| [entry.fetch("node"), partition_range(entry)] }
+    if ranges.size != entries.size || ranges.values.sort.each_cons(2).any? { |(start, length), (next_start, _)| start + length > next_start }
+      raise "Data partitions overlap or repeat in the partition table"
+    end
+
+    ranges
+  end
+
+  def partition_range(entry)
+    offset, length = entry.values_at("start", "size").map { |value| Integer(value) * 512 }
     raise "Unsupported partition geometry" unless offset.positive? && length.positive? && offset + length <= File.size(DISK)
 
-    type = capture("blkid", "-p", "-O", offset.to_s, "-S", length.to_s, "-s", "TYPE", "-o", "value", DISK)
-    raise "Root partition is not ext4" unless type.strip == "ext4"
-
     [offset, length]
+  end
+
+  def mount_filesystem(target, offset, length, root: false)
+    type = capture("blkid", "-p", "-O", offset.to_s, "-S", length.to_s, "-s", "TYPE", "-o", "value", DISK).strip
+    unless FILESYSTEMS.key?(type) && (!root || type != "vfat")
+      raise "Unsupported filesystem #{type.inspect} at #{target.delete_prefix(ROOT)}"
+    end
+
+    options = "loop,offset=#{offset},sizelimit=#{length}"
+    options += ",ro#{FILESYSTEMS.fetch(type)}" if %w[inspect metadata].include?(@operation)
+    mount(target, "-t", type, "-o", options, DISK)
+  end
+
+  def mount_target(path)
+    path.delete_prefix("/").split("/").reduce(ROOT) do |parent, component|
+      target = File.join(parent, component)
+      if @operation == "prepare" && !File.exist?(target) && !File.symlink?(target)
+        Dir.mkdir(target)
+      end
+      unless File.directory?(target) && !File.symlink?(target)
+        raise "Mount point must be a real guest directory: #{path}"
+      end
+
+      target
+    end
   end
 
   def prepare_devices
@@ -108,9 +153,10 @@ class ImageHelper
   end
 
   def validate_root
-    raise "Root partition must contain /boot" unless File.directory?("#{ROOT}/boot") && !File.symlink?("#{ROOT}/boot")
-
-    raise "Only ARM64 Linux images are supported" unless capture("readelf", "-h", guest_path("/bin/sh")).match?(/Machine:\s+AArch64$/)
+    machine = MACHINES.fetch(RbConfig::CONFIG.fetch("host_cpu"))
+    unless capture("readelf", "-h", guest_path("/bin/sh")).match?(/Machine:\s+#{Regexp.escape(machine)}$/)
+      raise "Guest architecture does not match the helper (#{machine})"
+    end
 
     fstab = begin
       guest_path("/etc/fstab")
@@ -119,8 +165,13 @@ class ImageHelper
     end
     raise "Guest fstab must be a regular file" unless File.file?(fstab)
 
-    if File.foreach(fstab).any? { |line| !line.lstrip.start_with?("#") && %w[/boot /boot/efi].include?(line.split[1]) }
-      raise "Separate boot filesystems are unsupported"
+    File.foreach(fstab) do |line|
+      next if line.lstrip.start_with?("#")
+
+      path = line.split[1]
+      if (path == "/boot" || path&.start_with?("/boot/")) && !@layout.key?(path)
+        raise "Configure the separate boot filesystem #{path} in driver.mounts"
+      end
     end
   end
 
@@ -146,29 +197,15 @@ class ImageHelper
   end
 
   def prepare_chroot
-    %w[opt run dev proc sys].each do |path|
+    %w[run dev proc sys].each do |path|
       guest = "#{ROOT}/#{path}"
       raise "Missing Linux mount directory /#{path}" unless File.directory?(guest) && !File.symlink?(guest)
     end
 
-    runtime = "#{ROOT}#{CINC}"
-    marker = "#{STAGING}/.cinc-mountpoint"
-    if File.exist?(runtime) || File.symlink?(runtime)
-      unless File.file?(marker) && File.directory?(runtime) && !File.symlink?(runtime)
-        raise "Guest already contains #{CINC}"
-      end
-      Dir.rmdir(runtime)
-    end
-    FileUtils.touch(marker)
-    Dir.mkdir(runtime)
-    @runtime = runtime
-    mount(runtime, "--bind", CINC)
-    command("mount", "-o", "remount,bind,ro,nosuid,nodev", runtime)
-
     mount("#{ROOT}/run", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev", "tmpfs")
     resolver = "#{ROOT}/run/systemd/resolve"
     FileUtils.mkdir_p([resolver, "#{ROOT}#{RUNTIME}"])
-    FileUtils.cp("/usr/local/lib/kitchen/guest_cinc.rb", "#{ROOT}/run/guest_cinc.rb")
+    FileUtils.cp("/usr/local/lib/kitchen/guest_cinc.rb", "#{ROOT}/run/guest_cinc.rb") if @operation == "converge"
     stat = File.stat(STAGING)
     @staging_owner = "#{stat.uid}:#{stat.gid}"
     mount("#{ROOT}#{RUNTIME}", "--bind", STAGING)
@@ -184,6 +221,25 @@ class ImageHelper
     %w[proc sysfs].zip(%w[proc sys]).each do |type, path|
       mount("#{ROOT}/#{path}", "-t", type, "-o", "ro,nosuid,nodev,noexec", type)
     end
+    mount_cinc if %w[converge exec].include?(@operation)
+  end
+
+  def mount_cinc
+    raise "Missing Linux mount directory /opt" unless File.directory?("#{ROOT}/opt") && !File.symlink?("#{ROOT}/opt")
+
+    runtime = "#{ROOT}#{CINC}"
+    marker = "#{STAGING}/.cinc-mountpoint"
+    if File.exist?(runtime) || File.symlink?(runtime)
+      unless File.file?(marker) && File.directory?(runtime) && !File.symlink?(runtime)
+        raise "Guest already contains #{CINC}"
+      end
+      Dir.rmdir(runtime)
+    end
+    FileUtils.touch(marker)
+    Dir.mkdir(runtime)
+    @runtime = runtime
+    mount(runtime, "--bind", CINC)
+    command("mount", "-o", "remount,bind,ro,nosuid,nodev", runtime)
   end
 
   def guest(*argv)
@@ -219,29 +275,33 @@ class ImageHelper
 
   def cleanup
     ok = !@staging_owner || system("chown", "-hRP", "--", @staging_owner, STAGING)
+    ok = remove_cinc_mountpoint && ok if @runtime && !@mounts.include?(@runtime)
     @mounts.reverse_each do |target|
-      if target == ROOT && @runtime && File.directory?(@runtime) && !@runtime_mounted
-        begin
-          Dir.rmdir(@runtime)
-          FileUtils.rm_f("#{STAGING}/.cinc-mountpoint")
-        rescue SystemCallError => e
-          warn e.message
-          ok = false
-        end
-      end
-      unless system("umount", target)
-        @runtime_mounted = true if target == @runtime
+      if system("umount", target)
+        ok = remove_cinc_mountpoint && ok if target == @runtime
+      else
         ok = false
       end
     end
     raise "Image cleanup failed" unless ok
+  end
+
+  def remove_cinc_mountpoint
+    Dir.rmdir(@runtime)
+    FileUtils.rm_f("#{STAGING}/.cinc-mountpoint")
+    true
+  rescue SystemCallError => e
+    warn e.message
+    false
   end
 end
 
 ENV["LC_ALL"] = "C"
 %w[HUP INT TERM].each { |signal| Signal.trap(signal) { raise SignalException, signal } }
 begin
-  ImageHelper.new(*ARGV.shift(2)).run(ARGV)
+  operation, partition = ARGV.shift(2)
+  layout = ARGV.first == "--mounts" ? JSON.parse(ARGV.shift(2).last) : {}
+  ImageHelper.new(operation, partition, layout).run(ARGV)
 rescue StandardError => e
   warn e.message
   exit 1
