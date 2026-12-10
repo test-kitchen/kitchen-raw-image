@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "kitchen/raw_image/version"
 require "kitchen/transport/base"
 require "fileutils"
 require "tmpdir"
@@ -8,7 +9,7 @@ module Kitchen
   module Transport
     class RawImage < Kitchen::Transport::Base
       kitchen_transport_api_version 1
-      plugin_version "0.1.0"
+      plugin_version Kitchen::RawImage::VERSION
 
       def connection(state, &block)
         Connection.new({ driver: instance.driver, state: state, logger: logger }, &block)

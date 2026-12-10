@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "kitchen/raw_image/version"
 require "kitchen/driver/base"
 require_relative "../raw_image/helper"
 require_relative "../raw_image/workspace"
@@ -8,7 +9,7 @@ module Kitchen
   module Driver
     class RawImage < Kitchen::Driver::Base
       kitchen_driver_api_version 2
-      plugin_version "0.1.0"
+      plugin_version Kitchen::RawImage::VERSION
 
       default_config :source, nil
       default_config :source_sha256, nil
