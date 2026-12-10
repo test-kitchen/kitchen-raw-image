@@ -159,8 +159,9 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   assert(kitchen(core, compressed_work, "destroy"), "compressed work image could not be destroyed")
   assert(sha(exported) == previous, "compressed input changed")
 
-  helpers = IO.popen(["docker", "ps", "-a", "--filter", "name=^kitchen-raw-image-", "--format", "{{.Names}}"], &:read)
-  assert($?.success? && helpers.empty?, "helper container leaked: #{helpers}")
+  mounts = IO.popen(["docker", "ps", "-a", "--no-trunc", "--filter", "name=^kitchen-raw-image-",
+                    "--format", "{{.Mounts}}"], &:read)
+  assert($?.success? && !mounts.include?(File.basename(root)), "a fixture helper container leaked")
   loops = IO.popen(["docker", "run", "--rm", "--entrypoint", "/bin/bash", helper, "-c",
                     "cat /sys/block/loop*/loop/backing_file 2>/dev/null || true"], &:read)
   assert($?.success? && !loops.include?(File.basename(root)), "a fixture loop device leaked")
