@@ -57,3 +57,17 @@ Package requires successful convergence, runs the optional sealing command,
 then unmounts before compressing. Successful package atomically replaces the
 configured export. A failure leaves the previous export and the private work
 image available. Destroy removes the private image and its staging files.
+
+### HAProxy cookbook smoke test
+
+Copy `test/haproxy` to a temporary directory. Under its `data/cookbooks`,
+stage the Sous Chefs `haproxy` cookbook at
+`3d7138905e6217f68988bcee9453e8f2c37dfe63` and `yum-epel` at
+`0ae39de8b609c2904012f4da4cf261b6e3361f74`. Export `SOURCE_IMAGE` (an
+absolute path to an ARM64 Ubuntu Noble image with ext4 partition 1),
+`SOURCE_SHA256` and `HELPER_IMAGE` (local Docker image ID). Run the Kitchen
+lifecycle above from that directory. The recipe installs the distribution
+package, configures a loopback listener, and enables the service offline.
+Mount the exported image read-only to verify the listener in
+`/etc/haproxy/haproxy.cfg`, `haproxy -c -f /etc/haproxy/haproxy.cfg`, and
+`systemctl --root=/ is-enabled haproxy.service` inside its root filesystem.

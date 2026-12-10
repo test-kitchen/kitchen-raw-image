@@ -11,14 +11,7 @@ module Kitchen
       default_config :sudo, false
 
       def call(state)
-        driver = instance.driver
-        driver.with_instance_lifecycle do
-          directory = driver.work_directory(state)
-          marker = File.join(directory, "converged")
-          FileUtils.rm_f(marker)
-          super
-          File.write(marker, "")
-        end
+        instance.driver.converge_image(state) { super }
       end
     end
   end

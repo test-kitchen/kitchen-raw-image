@@ -70,6 +70,7 @@ module Kitchen
           yield directory
           state[:raw_image_id] = token
           state[:raw_image_source] = path
+          state[:raw_image_sha256] = actual
         ensure
           FileUtils.remove_entry_secure(directory) unless state[:raw_image_id] == token
         end
@@ -86,6 +87,17 @@ module Kitchen
         path
       end
 
+      def converge(directory)
+        marker = File.join(directory, "converged")
+        FileUtils.rm_f(marker)
+        yield
+        File.write(marker, "")
+      end
+
+      def converged?(directory)
+        File.file?(File.join(directory, "converged"))
+      end
+
       def destroy(state)
         token = state[:raw_image_id]
         return unless token
@@ -94,6 +106,7 @@ module Kitchen
         FileUtils.remove_entry_secure(path) if File.directory?(path) && !File.symlink?(path)
         state.delete(:raw_image_id)
         state.delete(:raw_image_source)
+        state.delete(:raw_image_sha256)
       end
 
       def export(directory, destination, source)

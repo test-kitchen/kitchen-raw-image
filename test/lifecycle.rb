@@ -57,7 +57,7 @@ bootstrap = <<~'BASH'
   set -euo pipefail
   cd /run/kitchen/work
   mkdir -p cookbooks/smoke/recipes cache
-  echo "file '/converged' do; content 'Cinc wrote this'; end" > cookbooks/smoke/recipes/default.rb
+  echo "file '/opt/converged' do; content 'Cinc wrote this'; end" > cookbooks/smoke/recipes/default.rb
   cat > client.rb <<'CHEF'
   cookbook_path ['/run/kitchen/work/cookbooks']
   file_cache_path '/run/kitchen/work/cache'
@@ -106,7 +106,7 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   end
   assert(metadata(image_helper, input_dir) == metadata(image_helper, result_dir), "bytes outside the root partition changed")
   assert(sha(source) == source_digest, "input changed")
-  result = image_helper.run(result_dir, "execute", "grep -Fx 'Cinc wrote this' /converged && test -f /sealed")
+  result = image_helper.run(result_dir, "execute", "grep -Fx 'Cinc wrote this' /opt/converged && test -f /sealed")
   assert(result.success?, "convergence or sealing did not reach the export")
   puts "PASS create, Cinc converge, seal, export, source digest and partition/bootloader bytes"
 
@@ -136,6 +136,17 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   assert(sha(exported) == previous, "interrupted package replaced the previous export")
   assert(Dir.glob("#{work}/.raw-image-*.xz").empty?, "partial export remained")
   puts "PASS interrupted export preserved the previous output and removed the temporary file"
+
+  alternate = File.join(root, "alternate.img")
+  File.link(source, alternate)
+  [{ "source" => alternate }, { "source_sha256" => "0" * 64 }].each do |change|
+    config = default_config.merge("driver" => default_config.fetch("driver").merge(change))
+    File.write(File.join(work, "kitchen.yml"), YAML.dump(config))
+    assert(!kitchen(core, work, "converge"), "changed input was accepted")
+    assert(sha(exported) == previous, "changed input replaced the previous export")
+  end
+  File.write(File.join(work, "kitchen.yml"), YAML.dump(default_config))
+  puts "PASS source path and checksum drift rejected"
 
   File.write(script, "#!/bin/sh\ntouch /partial\nexit 42\n")
   assert(!kitchen(core, work, "converge"), "failing convergence succeeded")

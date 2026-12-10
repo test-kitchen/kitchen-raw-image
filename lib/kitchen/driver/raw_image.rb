@@ -48,8 +48,7 @@ module Kitchen
       def package(state)
         with_instance_lifecycle do
           directory = work_directory(state)
-          marker = File.join(directory, "converged")
-          unless File.file?(marker) && !state[:last_error] && %w[converge setup verify].include?(state[:last_action])
+          unless workspace.converged?(directory) && !state[:last_error] && %w[converge setup verify].include?(state[:last_action])
             raise ActionFailed, "Run a successful converge before packaging"
           end
 
@@ -61,7 +60,16 @@ module Kitchen
         end
       end
 
+      def converge_image(state, &block)
+        with_instance_lifecycle { workspace.converge(work_directory(state), &block) }
+      end
+
       def work_directory(state)
+        source = File.realpath(local_path(config[:source], "source"))
+        unless source == state[:raw_image_source] && config[:source_sha256].to_s.downcase == state[:raw_image_sha256]
+          raise ActionFailed, "Source path or checksum differs from the verified input; destroy and create the instance"
+        end
+
         unless state[:raw_image_partition] == helper.root_partition
           raise ActionFailed, "Root partition does not match the created instance"
         end

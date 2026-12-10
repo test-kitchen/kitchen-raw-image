@@ -39,7 +39,7 @@ limit=$((length * sector_size))
 for ((minor=0; minor<256; minor++)); do
   [[ -b /dev/loop$minor ]] || mknod -m 0600 "/dev/loop$minor" b 7 "$minor"
 done
-mkdir /rootfs /scratch
+mkdir /rootfs
 mounts=()
 cleanup() {
   local status=$? path
@@ -49,6 +49,12 @@ cleanup() {
     if ! umount "$path"; then
       echo "Failed to unmount $path" >&2
       status=1
+    elif [[ $path == /rootfs/opt/cinc && -f /staging/.cinc-mountpoint ]]; then
+      if rmdir /rootfs/opt/cinc; then
+        rm -f /staging/.cinc-mountpoint
+      else
+        status=1
+      fi
     fi
   done
   exit "$status"
@@ -93,10 +99,13 @@ fi
 for path in opt run dev proc sys; do
   [[ -d /rootfs/$path && ! -L /rootfs/$path ]] || fail "Missing Linux mount directory /$path"
 done
-mount_image -t tmpfs -o mode=0700,nosuid,nodev tmpfs /scratch
-mkdir /scratch/upper /scratch/overlay-work
-mount_image -t overlay -o lowerdir=/rootfs/opt,upperdir=/scratch/upper,workdir=/scratch/overlay-work overlay /rootfs/opt
-[[ ! -e /rootfs/opt/cinc && ! -L /rootfs/opt/cinc ]] || fail "Guest already contains /opt/cinc"
+# Only the runtime is temporary. Guest packages can install into the rest of /opt.
+if [[ -e /rootfs/opt/cinc || -L /rootfs/opt/cinc ]]; then
+  [[ -f /staging/.cinc-mountpoint && -d /rootfs/opt/cinc && ! -L /rootfs/opt/cinc ]] ||
+    fail "Guest already contains /opt/cinc"
+  rmdir /rootfs/opt/cinc || fail "Cinc mount point is not empty"
+fi
+touch /staging/.cinc-mountpoint
 mkdir /rootfs/opt/cinc
 mount_image --bind /opt/cinc /rootfs/opt/cinc
 mount -o remount,bind,ro,nosuid,nodev /rootfs/opt/cinc
