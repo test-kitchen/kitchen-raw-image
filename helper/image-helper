@@ -41,9 +41,14 @@ for ((minor=0; minor<256; minor++)); do
 done
 mkdir /rootfs
 mounts=()
+staging_owner=
 cleanup() {
   local status=$? path
   trap - EXIT
+  # Chroot commands run as root, but Kitchen owns the host staging directory.
+  if [[ -n $staging_owner ]] && ! chown -hRP -- "$staging_owner" /staging; then
+    status=1
+  fi
   for ((i=${#mounts[@]}-1; i>=0; i--)); do
     path=${mounts[i]}
     if ! umount "$path"; then
@@ -112,6 +117,7 @@ mount -o remount,bind,ro,nosuid,nodev /rootfs/opt/cinc
 
 mount_image -t tmpfs -o mode=0755,nosuid,nodev tmpfs /rootfs/run
 mkdir -p /rootfs/run/kitchen /rootfs/run/systemd/resolve
+staging_owner=$(stat -c "%u:%g" /staging)
 mount_image --bind /staging /rootfs/run/kitchen
 cp /etc/resolv.conf /rootfs/run/systemd/resolve/resolv.conf
 cp /etc/resolv.conf /rootfs/run/systemd/resolve/stub-resolv.conf
