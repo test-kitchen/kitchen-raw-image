@@ -1,0 +1,168 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "digest"
+require "fileutils"
+require "json"
+require "rbconfig"
+require "tempfile"
+require "timeout"
+require "tmpdir"
+require "yaml"
+
+core, helper, source, unsupported = ARGV
+abort "usage: test/lifecycle.rb CORE HELPER_ID ARM64_EXT4.img UNSUPPORTED.img" unless unsupported
+
+core, source, unsupported = [core, source, unsupported].map { |path| File.realpath(path) }
+ENV["RUBYLIB"] = [File.expand_path("../lib", __dir__), File.join(core, "lib")].join(File::PATH_SEPARATOR)
+$LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
+require File.join(core, "lib/kitchen/errors")
+require "kitchen/raw_image/helper"
+
+def assert(condition, message)
+  raise message unless condition
+end
+
+def sha(path)
+  Digest::SHA256.file(path).hexdigest
+end
+
+def kitchen(core, work, action)
+  argv = [RbConfig.ruby, File.join(core, "bin/kitchen"), action, "smoke"]
+  system(*argv, chdir: work)
+end
+
+def metadata(helper, directory)
+  Tempfile.create("metadata") do |output|
+    result = helper.run(directory, "metadata", out: output)
+    assert(result.success?, "could not read partition metadata")
+    output.rewind
+    JSON.parse(output.read)
+  end
+end
+
+source_digest = sha(source)
+default_config = {
+  "driver" => {
+    "name" => "raw_image", "source" => source, "source_sha256" => source_digest, "root_partition" => 1,
+    "helper_image" => helper, "export" => "export.img.xz", "seal_command" => "touch /sealed",
+  },
+  "transport" => { "name" => "raw_image" },
+  "provisioner" => { "name" => "raw_image", "script" => "bootstrap.sh" },
+  "platforms" => [{ "name" => "ubuntu" }],
+  "suites" => [{ "name" => "smoke" }],
+}
+bootstrap = <<~'BASH'
+  #!/bin/bash
+  set -euo pipefail
+  cd /run/kitchen/work
+  mkdir -p cookbooks/smoke/recipes cache
+  echo "file '/converged' do; content 'Cinc wrote this'; end" > cookbooks/smoke/recipes/default.rb
+  cat > client.rb <<'CHEF'
+  cookbook_path ['/run/kitchen/work/cookbooks']
+  file_cache_path '/run/kitchen/work/cache'
+  file_backup_path '/run/kitchen/work/cache/backup'
+  checksum_path '/run/kitchen/work/cache/checksums'
+  lockfile '/run/kitchen/work/cache/client.lock'
+  chef_license 'accept-no-persist'
+  CHEF
+  /opt/cinc/bin/cinc-client -z -c client.rb -o 'recipe[smoke]'
+BASH
+
+Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
+  cases = {
+    "bad-digest" => { "source_sha256" => "0" * 64 },
+    "unsupported" => { "source" => unsupported, "source_sha256" => sha(unsupported) },
+    "wrong-partition" => { "root_partition" => 2 },
+  }
+  cases.each do |name, overrides|
+    work = File.join(root, name)
+    FileUtils.mkdir(work)
+    config = default_config.merge("driver" => default_config.fetch("driver").merge(overrides))
+    File.write(File.join(work, "kitchen.yml"), YAML.dump(config))
+    assert(!kitchen(core, work, "create"), "#{name} was accepted")
+    assert(Dir.glob("#{work}/.kitchen/raw-image/*/disk.img").empty?, "#{name} retained a partial work image")
+  end
+  puts "PASS bad digest, unsupported layout and wrong partition"
+
+  work = File.join(root, "lifecycle")
+  FileUtils.mkdir(work)
+  File.write(File.join(work, "kitchen.yml"), YAML.dump(default_config))
+  script = File.join(work, "bootstrap.sh")
+  File.write(script, bootstrap)
+  assert(kitchen(core, work, "create"), "create failed")
+  assert(kitchen(core, work, "converge"), "converge failed")
+  assert(kitchen(core, work, "package"), "package failed")
+
+  exported = File.join(work, "export.img.xz")
+  previous = sha(exported)
+  image_helper = Kitchen::RawImage::Helper.new(helper, 1)
+  input_dir = File.join(root, "source")
+  result_dir = File.join(root, "result")
+  [input_dir, result_dir].each { |dir| FileUtils.mkdir_p(File.join(dir, "staging")) }
+  File.link(source, File.join(input_dir, "disk.img"))
+  File.open(File.join(result_dir, "disk.img"), "wb") do |raw|
+    assert(system("xz", "-dc", "--", exported, out: raw), "export did not decompress")
+  end
+  assert(metadata(image_helper, input_dir) == metadata(image_helper, result_dir), "bytes outside the root partition changed")
+  assert(sha(source) == source_digest, "input changed")
+  result = image_helper.run(result_dir, "execute", "grep -Fx 'Cinc wrote this' /converged && test -f /sealed")
+  assert(result.success?, "convergence or sealing did not reach the export")
+  puts "PASS create, Cinc converge, seal, export, source digest and partition/bootloader bytes"
+
+  shim_dir = File.join(work, "shim")
+  FileUtils.mkdir(shim_dir)
+  ready = File.join(work, "compressing")
+  File.write(File.join(shim_dir, "xz"), <<~'SH', mode: "w", perm: 0o755)
+    #!/bin/sh
+    printf 'partial export'
+    touch "$RAW_IMAGE_TEST_MARKER"
+    exec sleep 60
+  SH
+  env = { "PATH" => "#{shim_dir}:#{ENV.fetch('PATH')}", "RAW_IMAGE_TEST_MARKER" => ready }
+  pid = Process.spawn(env, RbConfig.ruby, File.join(core, "bin/kitchen"), "package", "smoke", chdir: work)
+  begin
+    Timeout.timeout(30) { sleep 0.05 until File.exist?(ready) }
+    Process.kill("INT", pid)
+    _, status = Timeout.timeout(10) { Process.wait2(pid) }
+    pid = nil
+    assert(!status.success?, "interrupted package succeeded")
+  ensure
+    if pid
+      Process.kill("TERM", pid)
+      Process.wait(pid)
+    end
+  end
+  assert(sha(exported) == previous, "interrupted package replaced the previous export")
+  assert(Dir.glob("#{work}/.raw-image-*.xz").empty?, "partial export remained")
+  puts "PASS interrupted export preserved the previous output and removed the temporary file"
+
+  File.write(script, "#!/bin/sh\ntouch /partial\nexit 42\n")
+  assert(!kitchen(core, work, "converge"), "failing convergence succeeded")
+  assert(!kitchen(core, work, "package"), "failed work was packaged")
+  private_image = Dir.glob("#{work}/.kitchen/raw-image/*/disk.img").fetch(0)
+  assert(File.file?(private_image), "failed work image was removed")
+  assert(sha(exported) == previous, "convergence failure replaced the previous export")
+  puts "PASS convergence failure preserved the previous output and private work image"
+
+  assert(kitchen(core, work, "destroy"), "destroy failed")
+  assert(!File.exist?(private_image), "destroy retained the work image")
+  assert(sha(exported) == previous, "destroy removed the export")
+  puts "PASS destroy removed the private image and retained the export"
+
+  # The compressed source takes a different checksum and copy path.
+  compressed_work = File.join(root, "compressed")
+  FileUtils.mkdir(compressed_work)
+  config = default_config.merge("driver" => default_config.fetch("driver").merge("source" => exported, "source_sha256" => previous))
+  File.write(File.join(compressed_work, "kitchen.yml"), YAML.dump(config))
+  assert(kitchen(core, compressed_work, "create"), "compressed input was rejected")
+  assert(kitchen(core, compressed_work, "destroy"), "compressed work image could not be destroyed")
+  assert(sha(exported) == previous, "compressed input changed")
+
+  helpers = IO.popen(["docker", "ps", "-a", "--filter", "name=^kitchen-raw-image-", "--format", "{{.Names}}"], &:read)
+  assert($?.success? && helpers.empty?, "helper container leaked: #{helpers}")
+  loops = IO.popen(["docker", "run", "--rm", "--entrypoint", "/bin/bash", helper, "-c",
+                    "cat /sys/block/loop*/loop/backing_file 2>/dev/null || true"], &:read)
+  assert($?.success? && !loops.include?(File.basename(root)), "a fixture loop device leaked")
+  puts "PASS compressed input and helper/loop cleanup"
+end
