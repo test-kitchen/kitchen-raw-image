@@ -125,6 +125,17 @@ for XZ compression, or `.tar` for an archive with one `disk.img` member.
 Kitchen does not boot the export. Verify firmware and boot behaviour on the
 target board or in a compatible emulator.
 
+Kitchen checks the destination before sealing. Before replacing a tar archive,
+it checks the member list and compares the extracted bytes with the sealed disk.
+This adds a read of both files without storing another copy. Kitchen ignores
+`TAR_OPTIONS` when creating and checking the archive.
+
+If sealing or the subsequent inspection fails or is interrupted, run
+`kitchen converge` successfully before packaging again. The private disk can
+contain partial changes. If convergence cannot undo them, destroy the instance
+and create it again from the verified source. If only the export failed, you
+can retry `kitchen package`. A retry runs the configured seal recipe again.
+
 ## HAProxy cookbook smoke test
 
 Copy `test/haproxy` to a temporary directory. Under its `data/cookbooks`,

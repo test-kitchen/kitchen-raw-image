@@ -27,9 +27,9 @@ def sha(path)
   Digest::SHA256.file(path).hexdigest
 end
 
-def kitchen(core, work, action)
+def kitchen(core, work, action, env = {})
   argv = [RbConfig.ruby, File.join(core, "bin/kitchen"), action, "smoke"]
-  system(*argv, chdir: work)
+  system(env, *argv, chdir: work)
 end
 
 def metadata(helper, directory)
@@ -61,6 +61,88 @@ recipe = <<~CHEF
     content File.read("/run/kitchen/work/cookbook-input.txt")
   end
 CHEF
+
+def verify_interrupted_export(core, work, env, ready, exported)
+  previous = sha(exported)
+  env = env.merge("RAW_IMAGE_TEST_MARKER" => ready)
+  pid = Process.spawn(env, RbConfig.ruby, File.join(core, "bin/kitchen"), "package", "smoke", chdir: work)
+  begin
+    Timeout.timeout(30) { sleep 0.05 until File.exist?(ready) }
+    Process.kill("INT", pid)
+    _, status = Timeout.timeout(10) { Process.wait2(pid) }
+    pid = nil
+    assert(!status.success?, "interrupted package succeeded")
+  ensure
+    if pid
+      Process.kill("TERM", pid)
+      Process.wait(pid)
+    end
+  end
+  assert(sha(exported) == previous, "interrupted package replaced the previous export")
+  assert(Dir.glob("#{work}/.raw-image-*").empty?, "partial export remained")
+  puts "PASS interrupted export preserved the previous output and removed the temporary file"
+end
+
+def verify_package_recovery(core, work, config)
+  driver = config.fetch("driver")
+  archive = driver.fetch("export")
+  previous = sha(archive)
+  yaml = File.join(work, "kitchen.yml")
+  seal = File.join(work, "seal.rb")
+  original = File.read(seal)
+  disk = Dir.glob("#{work}/.kitchen/raw-image/*/disk.img").fetch(0)
+
+  Dir.mktmpdir("bad-tar-", work) do |bin|
+    # Simulate successful creation of bad archives and a stalled listing.
+    File.write(File.join(bin, "tar"), <<~RUBY, mode: "w", perm: 0o755)
+      #!#{RbConfig.ruby}
+      ENV["PATH"] = ENV.fetch("ORIGINAL_PATH")
+      if ARGV.include?("-tf") && ENV["RAW_IMAGE_TEST_MARKER"]
+        File.write(ENV.fetch("RAW_IMAGE_TEST_MARKER"), "")
+        sleep 60
+      end
+      if ARGV.include?("-cf")
+        case ENV["BAD_ARCHIVE"]
+        when "empty"
+          print "\\0" * 1024
+          exit
+        when "wrong-disk"
+          exec("tar", "-C", __dir__, "-cf", "-", "disk.img")
+        end
+      end
+      exec("tar", *ARGV)
+    RUBY
+    File.write(File.join(bin, "disk.img"), "wrong bytes")
+    env = { "PATH" => "#{bin}:#{ENV.fetch('PATH')}", "ORIGINAL_PATH" => ENV.fetch("PATH") }
+    %w[empty wrong-disk].each do |failure|
+      assert(!kitchen(core, work, "package", env.merge("BAD_ARCHIVE" => failure)), "accepted #{failure} tar")
+      assert(sha(archive) == previous, "invalid tar changed the previous export")
+      assert(Dir.glob("#{work}/.raw-image-*").empty?, "invalid temporary archive remained")
+    end
+    verify_interrupted_export(core, work, env, File.join(bin, "listing"), archive)
+  end
+  assert(kitchen(core, work, "package"), "archive failure required another converge")
+  previous = sha(archive)
+
+  File.write(seal, 'File.write("/partial-seal", "started"); raise "intentional seal failure"')
+  before = sha(disk)
+  File.write(yaml, YAML.dump(config.merge("driver" => driver.merge("export" => driver.fetch("source")))))
+  assert(!kitchen(core, work, "package"), "source overwrite was allowed")
+  assert(sha(disk) == before, "invalid destination ran the seal")
+
+  File.write(yaml, YAML.dump(config))
+  assert(!kitchen(core, work, "package"), "failed seal succeeded")
+  assert(sha(disk) != before, "the failing seal did not modify the private disk")
+  File.write(yaml, YAML.dump(config.merge("driver" => driver.merge("seal_recipe" => nil))))
+  assert(!kitchen(core, work, "package"), "removing the recipe allowed a partially sealed export")
+  assert(sha(archive) == previous, "failed seal changed the previous export")
+  assert(sha(driver.fetch("source")) == driver.fetch("source_sha256"), "source changed during failed packaging")
+  File.write(seal, original)
+  File.write(yaml, YAML.dump(config))
+  assert(kitchen(core, work, "converge"), "recovery converge failed")
+  assert(kitchen(core, work, "package"), "successful converge did not restore packaging")
+  puts "PASS invalid archive handling, seal failure and package recovery"
+end
 
 def verify_pi_layout(root, core, helper, platform, pi_image, default_config)
   pi_image = File.realpath(pi_image)
@@ -168,12 +250,15 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
   tar_path = File.join(work, "export.tar")
   config = default_config.merge("driver" => default_config.fetch("driver").merge("export" => tar_path))
   File.write(File.join(work, "kitchen.yml"), YAML.dump(config))
-  assert(kitchen(core, work, "package"), "tar package failed")
-  members = IO.popen(["tar", "-tf", tar_path], &:read)
+  assert(kitchen(core, work, "package", "TAR_OPTIONS" => "--exclude=disk.img"), "tar package failed")
+  tar_env = { "TAR_OPTIONS" => nil }
+  members = IO.popen(tar_env, ["tar", "-tf", tar_path], &:read)
   assert($?.success? && members.lines.map(&:strip) == ["disk.img"], "tar must contain the raw disk image")
   tar_disk = File.join(root, "tar-disk.img")
-  File.open(tar_disk, "wb") { |file| assert(system("tar", "-xOf", tar_path, "disk.img", out: file), "tar extraction failed") }
+  File.open(tar_disk, "wb") { |file| assert(system(tar_env, "tar", "-xOf", tar_path, "disk.img", out: file), "tar extraction failed") }
   assert(sha(tar_disk) == sha(Dir.glob("#{work}/.kitchen/raw-image/*/disk.img").fetch(0)), "tar disk differs from the sealed image")
+  File.unlink(tar_disk)
+  verify_package_recovery(core, work, config)
   File.write(File.join(work, "kitchen.yml"), YAML.dump(default_config))
   puts "PASS package exported a usable tar containing the sealed disk"
 
@@ -199,23 +284,8 @@ Dir.mktmpdir("raw-image-lifecycle-", File.dirname(source)) do |root|
     File.write(ENV.fetch("RAW_IMAGE_TEST_MARKER"), "")
     sleep 60
   RUBY
-  env = { "PATH" => "#{shim_dir}:#{ENV.fetch('PATH')}", "RAW_IMAGE_TEST_MARKER" => ready }
-  pid = Process.spawn(env, RbConfig.ruby, File.join(core, "bin/kitchen"), "package", "smoke", chdir: work)
-  begin
-    Timeout.timeout(30) { sleep 0.05 until File.exist?(ready) }
-    Process.kill("INT", pid)
-    _, status = Timeout.timeout(10) { Process.wait2(pid) }
-    pid = nil
-    assert(!status.success?, "interrupted package succeeded")
-  ensure
-    if pid
-      Process.kill("TERM", pid)
-      Process.wait(pid)
-    end
-  end
-  assert(sha(exported) == previous, "interrupted package replaced the previous export")
-  assert(Dir.glob("#{work}/.raw-image-*").empty?, "partial export remained")
-  puts "PASS interrupted export preserved the previous output and removed the temporary file"
+  env = { "PATH" => "#{shim_dir}:#{ENV.fetch('PATH')}" }
+  verify_interrupted_export(core, work, env, ready, exported)
 
   alternate = File.join(root, "alternate.img")
   File.link(source, alternate)
