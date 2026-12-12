@@ -60,18 +60,19 @@ module Kitchen
           end
 
           destination = local_path(config[:export], "export")
-          if config[:seal_recipe]
-            seal = local_path(config[:seal_recipe], "seal_recipe")
-            FileUtils.copy_file(seal, File.join(directory, "staging", "seal.rb"))
-            run_helper(directory, "exec", "/opt/cinc/embedded/bin/ruby", "/run/kitchen/seal.rb")
+          exported = workspace.export(directory, destination, state.fetch(:raw_image_source)) do
+            if config[:seal_recipe]
+              seal_image(directory)
+            else
+              run_helper(directory, "inspect")
+            end
           end
-          run_helper(directory, "inspect")
-          info("Exported #{workspace.export(directory, destination, state.fetch(:raw_image_source))}")
+          info("Exported #{exported}")
         end
       end
 
       def converge_image(state, &block)
-        with_instance_lifecycle { workspace.converge(work_directory(state), &block) }
+        with_instance_lifecycle { workspace.with_image_changes(work_directory(state), &block) }
       end
 
       def work_directory(state)
@@ -109,6 +110,15 @@ module Kitchen
       end
 
       private
+
+      def seal_image(directory)
+        seal = local_path(config[:seal_recipe], "seal_recipe")
+        FileUtils.copy_file(seal, File.join(directory, "staging", "seal.rb"))
+        workspace.with_image_changes(directory) do
+          run_helper(directory, "exec", "/opt/cinc/embedded/bin/ruby", "/run/kitchen/seal.rb")
+          run_helper(directory, "inspect")
+        end
+      end
 
       def workspace
         @workspace ||= Kitchen::RawImage::Workspace.new(config[:kitchen_root], instance.name)

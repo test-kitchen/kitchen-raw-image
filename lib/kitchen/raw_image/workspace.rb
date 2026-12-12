@@ -10,6 +10,7 @@ module Kitchen
   module RawImage
     class Workspace
       TOKEN = /\A[0-9a-f]{32}\z/
+      TAR_ENV = { "TAR_OPTIONS" => nil, "COPYFILE_DISABLE" => "1" }.freeze
 
       def initialize(root, name)
         raise ActionFailed, "Invalid instance name" unless /\A[\w-]+\z/.match?(name)
@@ -85,9 +86,10 @@ module Kitchen
         path
       end
 
-      def converge(directory)
+      # A failed or interrupted image change requires a fresh converge.
+      def with_image_changes(directory)
         marker = File.join(directory, "converged")
-        FileUtils.rm_f(marker)
+        File.unlink(marker) if File.exist?(marker)
         yield directory
         File.write(marker, "")
       end
@@ -116,10 +118,13 @@ module Kitchen
         if target == source || (File.exist?(target) && File.exist?(source) && File.identical?(target, source))
           raise ActionFailed, "Export would overwrite the source image"
         end
+        raise ActionFailed, "Export destination is a directory" if File.directory?(target)
 
         Tempfile.create(".raw-image-", parent) do |candidate|
+          yield if block_given?
           if target.end_with?(".tar")
-            stream({}, "tar", "-C", directory, "-cf", "-", "disk.img", out: candidate)
+            stream(TAR_ENV, "tar", "-C", directory, "-cf", "-", "disk.img", out: candidate)
+            verify_archive(candidate.path, File.join(directory, "disk.img"))
           elsif target.end_with?(".xz")
             xz("-zc", "-T0", "--", File.join(directory, "disk.img"), out: candidate)
           else
@@ -145,8 +150,32 @@ module Kitchen
         stream({ "XZ_DEFAULTS" => nil, "XZ_OPT" => nil }, "xz", *args, out: out)
       end
 
+      def verify_archive(archive, disk)
+        read_tar("-tf", archive) do |listing|
+          raise ActionFailed, "Export archive must contain exactly disk.img" unless listing.read == "disk.img\n"
+        end
+        read_tar("-xOf", archive, "disk.img") do |payload|
+          File.open(disk, "rb") do |image|
+            while (chunk = image.read(1024 * 1024))
+              raise ActionFailed, "Archived disk differs from the work image" unless payload.read(chunk.bytesize) == chunk
+            end
+            raise ActionFailed, "Archived disk exceeds the work image size" unless payload.eof?
+          end
+        end
+      end
+
+      def read_tar(*args)
+        IO.pipe do |reader, writer|
+          stream(TAR_ENV, "tar", *args, out: writer) do
+            writer.close
+            yield reader.binmode
+          end
+        end
+      end
+
       def stream(env, command, *args, out:)
         pid = Process.spawn(env, command, *args, out: out)
+        yield if block_given?
         _, result = Process.wait2(pid)
         pid = nil
         raise ActionFailed, "#{command} failed (#{result})" unless result.success?
